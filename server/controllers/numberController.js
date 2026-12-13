@@ -2,25 +2,72 @@
 import NumberRecord from "../models/NumberRecord.js";
 import ExcelJS from "exceljs";
 
-// Save a detected number
+// Validate and normalize a multiplier
+const parseMultiplier = (value) => {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const rawValue = value.trim();
+
+  // Accept values such as 3x, 3.25x, 73.85x
+  const match = rawValue.match(
+    /^(\d+(?:\.\d+)?)\s*x$/i
+  );
+
+  if (!match) {
+    return null;
+  }
+
+  const number = Number(match[1]);
+
+  if (
+    !Number.isFinite(number) ||
+    number < 0 ||
+    number > 999999
+  ) {
+    return null;
+  }
+
+  return {
+    rawValue: `${match[1]}x`,
+    number
+  };
+};
+
+// Save a detected multiplier
 export const createNumber = async (req, res) => {
   try {
     const {
+      rawValue,
       number,
       sessionId,
       capturedAt,
       confidence
     } = req.body;
 
-    if (
-      number === undefined ||
-      !Number.isSafeInteger(number) ||
-      number < 0 ||
-      number > 999999
+    // Prefer original OCR text
+    let parsed;
+
+    if (rawValue !== undefined) {
+      parsed = parseMultiplier(rawValue);
+    } else if (
+      typeof number === "number" &&
+      Number.isFinite(number) &&
+      number >= 0 &&
+      number <= 999999
     ) {
+      // Backward compatibility for older clients
+      parsed = {
+        number,
+        rawValue: `${number}x`
+      };
+    }
+
+    if (!parsed) {
       return res.status(400).json({
         success: false,
-        message: "Invalid number"
+        message: "Invalid multiplier. Example: 3.25x"
       });
     }
 
@@ -46,7 +93,8 @@ export const createNumber = async (req, res) => {
     }
 
     const record = await NumberRecord.create({
-      number,
+      number: parsed.number,
+      rawValue: parsed.rawValue,
       sessionId,
       capturedAt: date,
       confidence:
@@ -57,21 +105,23 @@ export const createNumber = async (req, res) => {
           : null
     });
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
-      message: "Number saved successfully",
+      message: "Multiplier saved successfully",
       data: record
     });
 
   } catch (error) {
-    res.status(500).json({
+    console.error("Save multiplier error:", error);
+
+    return res.status(500).json({
       success: false,
       message: error.message
     });
   }
 };
 
-// Get number history
+// Get multiplier history
 export const getNumbers = async (req, res) => {
   try {
     const page = Math.max(
@@ -100,7 +150,7 @@ export const getNumbers = async (req, res) => {
       NumberRecord.countDocuments(filter)
     ]);
 
-    res.json({
+    return res.json({
       success: true,
       data: records,
       pagination: {
@@ -112,7 +162,7 @@ export const getNumbers = async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message
     });
@@ -147,7 +197,7 @@ export const getStatistics = async (req, res) => {
         .lean()
     ]);
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         total,
@@ -157,33 +207,52 @@ export const getStatistics = async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message
     });
   }
 };
 
-// Correct a previously captured number
+// Correct a previously captured multiplier
 export const updateNumber = async (req, res) => {
   try {
-    const { number } = req.body;
+    const { rawValue, number } = req.body;
 
-    if (
-      !Number.isSafeInteger(number) ||
-      number < 0 ||
-      number > 999999
+    let parsed;
+
+    if (rawValue !== undefined) {
+      parsed = parseMultiplier(rawValue);
+    } else if (
+      typeof number === "number" &&
+      Number.isFinite(number) &&
+      number >= 0 &&
+      number <= 999999
     ) {
+      parsed = {
+        number,
+        rawValue: `${number}x`
+      };
+    }
+
+    if (!parsed) {
       return res.status(400).json({
         success: false,
-        message: "Invalid number"
+        message: "Invalid multiplier"
       });
     }
 
     const record = await NumberRecord.findByIdAndUpdate(
       req.params.id,
-      { number, verified: true },
-      { new: true, runValidators: true }
+      {
+        number: parsed.number,
+        rawValue: parsed.rawValue,
+        verified: true
+      },
+      {
+        new: true,
+        runValidators: true
+      }
     );
 
     if (!record) {
@@ -193,13 +262,13 @@ export const updateNumber = async (req, res) => {
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       data: record
     });
 
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message
     });
@@ -220,20 +289,20 @@ export const deleteNumber = async (req, res) => {
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       message: "Record deleted"
     });
 
   } catch (error) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message
     });
   }
 };
 
-// Export to Excel
+// Export multiplier history to Excel
 export const exportNumbers = async (req, res) => {
   try {
     const filter = {};
@@ -247,11 +316,13 @@ export const exportNumbers = async (req, res) => {
       .lean();
 
     const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet("Number History");
+
+    const sheet = workbook.addWorksheet("Game History");
 
     sheet.columns = [
       { header: "Serial No", key: "serial", width: 12 },
-      { header: "Number", key: "number", width: 15 },
+      { header: "Original Multiplier", key: "rawValue", width: 22 },
+      { header: "Numeric Value", key: "number", width: 16 },
       { header: "Date", key: "date", width: 16 },
       { header: "Time", key: "time", width: 16 },
       { header: "Session ID", key: "sessionId", width: 30 },
@@ -264,6 +335,7 @@ export const exportNumbers = async (req, res) => {
 
       sheet.addRow({
         serial: index + 1,
+        rawValue: record.rawValue || `${record.number}x`,
         number: record.number,
         date: date.toLocaleDateString("en-GB", {
           timeZone: "Asia/Kolkata"
@@ -281,6 +353,10 @@ export const exportNumbers = async (req, res) => {
       bold: true
     };
 
+    sheet.views = [
+      { state: "frozen", ySplit: 1 }
+    ];
+
     res.setHeader(
       "Content-Type",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -288,13 +364,15 @@ export const exportNumbers = async (req, res) => {
 
     res.setHeader(
       "Content-Disposition",
-      'attachment; filename="number-history.xlsx"'
+      'attachment; filename="game-history.xlsx"'
     );
 
     await workbook.xlsx.write(res);
     res.end();
 
   } catch (error) {
+    console.error("Excel export error:", error);
+
     if (!res.headersSent) {
       res.status(500).json({
         success: false,
